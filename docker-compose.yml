@@ -1,0 +1,79 @@
+networks:
+  internal:
+    driver: bridge
+
+services:
+  db:
+    image: postgres:16-alpine
+    networks: [internal]
+    environment:
+      POSTGRES_USER: tasks
+      POSTGRES_PASSWORD: tasks
+      POSTGRES_DB: tasks_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tasks -d tasks_db"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  api:
+    build: ./backend
+    networks: [internal]
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # По умолчанию — имя сервиса `db` в сети compose (корректный пользователь/пароль).
+      # Не используйте host.docker.internal:5432 здесь без необходимости: на Windows порт 5432
+      # на хосте часто занят другим PostgreSQL → 28P01 и API не поднимается → web не стартует → reset :8080.
+      # Если у вас только EAI_AGAIN на `db`, задайте в `.env` рядом с compose:
+      # DOCKER_API_DATABASE_URL=postgresql://tasks:tasks@host.docker.internal:5432/tasks_db
+      # и убедитесь, что 5432 на хосте ведёт именно в контейнер `db` этого проекта.
+      DATABASE_URL: ${DOCKER_API_DATABASE_URL:-postgresql://tasks:tasks@db:5432/tasks_db}
+      JWT_SECRET: ${JWT_SECRET:-dev-change-me-use-long-secret}
+      PORT: "3000"
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Реже EAI_AGAIN при резолве имени `db` на Docker Desktop
+      NODE_OPTIONS: "--dns-result-order=ipv4first"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_DOCKER: "true"
+        VITE_API_URL: ""
+    networks: [internal]
+    restart: unless-stopped
+    # nginx ходит в API через порт на хосте (обход поломанного DNS имени `api` в web).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  pgdata:
